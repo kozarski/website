@@ -1,9 +1,9 @@
 name: Merge dependency updates
 
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review]
-    branches: [main]
+  workflow_run:
+    workflows: [Site checks]
+    types: [completed]
 
 permissions:
   contents: write
@@ -11,52 +11,115 @@ permissions:
   actions: write
 
 concurrency:
-  group: dependabot-${{ github.event.pull_request.number }}
+  group: dependabot-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: true
 
 jobs:
   merge:
     if: >-
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
     steps:
-      - name: Read Update Details
-        id: metadata
-        uses: dependabot/fetch-metadata@v3
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Merge Passing Patch and Minor Updates
-        if: >-
-          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-minor'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          # Check the unprivileged build for this exact revision.
-          result=pending
-          for attempt in $(seq 1 90); do
-            result=$(gh api --method GET "repos/$GH_REPO/actions/workflows/checks.yml/runs" \
-              -f event=pull_request -f head_sha="$PR_HEAD" \
-              --jq '.workflow_runs | first | if . == null or .status != "completed" then "pending" else .conclusion end')
-            if [ "$result" = success ]; then
-              break
-            fi
-            if [ "$result" != pending ]; then
-              echo 'Site checks did not pass.'
-              exit 1
-            fi
-            sleep 10
-          done
-          if [ "$result" != success ]; then
-            echo 'Timed out waiting for site checks.'
-            exit 1
-          fi
-          gh pr merge "$PR_URL" --squash --match-head-commit "$PR_HEAD"
-          test "$(gh pr view "$PR_URL" --json state --jq .state)" = MERGED
-          # Token merges do not trigger push workflows.
-          gh workflow run deploy.yml --ref main
+          node - <<'EOF'
+          const { execFileSync } = require('node:child_process');
+
+          const repo = process.env.GH_REPO;
+          const headBranch = process.env.HEAD_BRANCH;
+          const headSha = process.env.HEAD_SHA;
+          const owner = repo.split('/')[0];
+
+          function gh(args) {
+            return execFileSync('gh', args, { encoding: 'utf8' }).trim();
+          }
+
+          function ghJson(args) {
+            return JSON.parse(gh(args));
+          }
+
+          const prs = ghJson([
+            'api',
+            '--method', 'GET',
+            `repos/${repo}/pulls`,
+            '-f', 'state=open',
+            '-f', 'base=main',
+            '-f', `head=${owner}:${headBranch}`
+          ]);
+
+          const pr = prs.find(item =>
+            item.head?.sha === headSha &&
+            item.user?.login === 'dependabot[bot]' &&
+            item.head?.repo?.full_name === repo &&
+            item.base?.ref === 'main' &&
+            !item.draft
+          );
+
+          if (!pr) {
+            console.log('No open Dependabot PR matching this verified commit.');
+            process.exit(0);
+          }
+
+          const commits = ghJson([
+            'api',
+            '--paginate',
+            '--slurp',
+            `repos/${repo}/pulls/${pr.number}/commits`
+          ]).flat();
+
+          if (!commits.length) {
+            console.error('PR has no commits.');
+            process.exit(1);
+          }
+
+          const allowedTypes = new Set([
+            'version-update:semver-patch',
+            'version-update:semver-minor'
+          ]);
+          const updateTypes = [];
+
+          for (const entry of commits) {
+            if (entry.author?.login !== 'dependabot[bot]' || entry.commit?.verification?.verified !== true) {
+              console.log(`Skipping auto-merge: unverified or non-Dependabot commit ${entry.sha}.`);
+              process.exit(0);
+            }
+
+            // Dependabot appends a YAML document delimited by --- and ... with update metadata.
+            const match = (entry.commit.message || '').match(/\r?\n---\r?\n(updated-dependencies:\r?\n[\s\S]*?)\r?\n\.\.\.(?:\r?\n|$)/);
+            if (!match) continue;
+            for (const line of match[1].split(/\r?\n/)) {
+              const typeMatch = line.match(/^\s+update-type:\s*["']?([^"'\s]+)["']?\s*$/);
+              if (typeMatch) updateTypes.push(typeMatch[1]);
+            }
+          }
+
+          if (!updateTypes.length) {
+            console.log('Skipping auto-merge: no Dependabot update-type metadata found.');
+            process.exit(0);
+          }
+
+          if (!updateTypes.every(type => allowedTypes.has(type))) {
+            console.log(`Skipping auto-merge: update types [${updateTypes.join(', ')}] require manual review.`);
+            process.exit(0);
+          }
+
+          gh(['pr', 'merge', pr.html_url, '--squash', '--match-head-commit', headSha]);
+          const state = gh(['pr', 'view', pr.html_url, '--json', 'state', '--jq', '.state']);
+          if (state !== 'MERGED') {
+            console.error(`Expected PR #${pr.number} to be MERGED, got ${state}.`);
+            process.exit(1);
+          }
+
+          // Token merges do not trigger push workflows.
+          gh(['workflow', 'run', 'deploy.yml', '--ref', 'main']);
+          console.log(`Merged Dependabot PR #${pr.number} (${updateTypes.join(', ')}) and triggered deploy.`);
+          EOF
